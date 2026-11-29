@@ -648,6 +648,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
         /// `start` is 0, this database is replaced by them; otherwise `start` must
         /// be this database's `committedSize`.
         pub fn applyReplicated(self: *Database(db_kind, HashInt), start: u64, reader: *std.Io.Reader, len: u64) !void {
+            const end = std.math.add(u64, start, len) catch return error.InvalidRange;
             var buffer: [4096]u8 = undefined;
             var position = start;
             if (start == 0) {
@@ -657,7 +658,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                 if (len < ROOT_HEADER_START) return error.InvalidRange;
                 const header = try readAndValidateHeader(reader);
                 position = fileSizeStart(header.version) + byteSizeOf(u64);
-                if (len < position) return error.InvalidRange;
+                if (len < position + byteSizeOf(RootTrailer)) return error.InvalidRange;
                 try self.core.setLength(0);
                 self.header = header;
                 try self.writeHeaders();
@@ -675,7 +676,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
             // one for the reader to stream into
             var writer = self.core.writer();
             try writer.seekTo(position);
-            var remaining = start + len - position;
+            var remaining = end - position;
             while (remaining > 0) {
                 const chunk = buffer[0..@min(buffer.len, remaining)];
                 try reader.readSliceAll(chunk);
@@ -685,9 +686,9 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
 
             if (len > 0) {
                 // the bytes must end with a trailer. update the root header to match it.
-                _ = try self.readRootTrailer(start + len);
+                _ = try self.readRootTrailer(end);
                 try self.core.sync();
-                try self.writeRootHeader();
+                try self.writeRootHeader(end);
                 try self.core.sync();
             }
         }
@@ -836,7 +837,8 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
 
         // the trailer that ends at `end`
         fn readRootTrailer(self: *Database(db_kind, HashInt), end: u64) !RootTrailer {
-            if (end < byteSizeOf(RootTrailer)) return error.InvalidDatabase;
+            const minimum_size = fileSizeStart(self.header.version) + byteSizeOf(u64) + byteSizeOf(RootTrailer);
+            if (end < minimum_size) return error.InvalidDatabase;
             const trailer_pos = end - byteSizeOf(RootTrailer);
             var reader = self.core.reader();
             try reader.seekTo(trailer_pos);
@@ -868,12 +870,11 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
             // never reached disk.
             try self.core.sync();
 
-            try self.writeRootHeader();
+            try self.writeRootHeader(trailer_pos + byteSizeOf(RootTrailer));
         }
 
-        // points the root header at the trailer that ends the file.
-        fn writeRootHeader(self: *Database(db_kind, HashInt)) !void {
-            const file_size = try self.core.length();
+        // points the root header at the trailer ending at `file_size`.
+        fn writeRootHeader(self: *Database(db_kind, HashInt), file_size: u64) !void {
             var writer = self.core.writer();
             try writer.seekTo(fileSizeStart(self.header.version));
             try writer.interface.writeInt(u64, file_size, .big);
@@ -3077,6 +3078,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     size: u64,
                     start_position: u64,
                     pos: u64,
+                    short_bytes: ?[byteSizeOf(u64)]u8 = null,
 
                     pub fn seekTo(self: *Reader, offset: u64) !void {
                         const logical_pos = self.logicalPos();
@@ -3101,6 +3103,14 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
 
                         const new_limit: std.Io.Limit = .limited64(@min(@backingInt(limit), r.size - r.pos));
                         const dest = new_limit.slice(try io_w.writableSliceGreedy(1));
+
+                        if (r.short_bytes) |bytes| {
+                            const start: usize = @intCast(r.pos);
+                            @memcpy(dest, bytes[start..][0..dest.len]);
+                            r.pos += dest.len;
+                            io_w.advance(dest.len);
+                            return dest.len;
+                        }
 
                         var core_reader = r.parent.db.core.reader();
                         core_reader.seekTo(r.start_position + r.pos) catch return error.ReadFailed;
@@ -3401,7 +3411,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     var core_reader = self.db.core.reader();
 
                     switch (slot_ptr.slot.tag) {
-                        .none => return if (buffer.len == 0) .{ .value = buffer } else error.EndOfStream,
+                        .none => return .{ .value = buffer[0..0] },
                         .bytes => {
                             try core_reader.seekTo(slot_ptr.slot.value);
                             const value_size = try takeInt(&core_reader.interface, u64, .big);
@@ -3508,9 +3518,9 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                                     .end = 0,
                                 },
                                 .size = value_size,
-                                // add one to get past the tag byte
-                                .start_position = (slot_ptr.position orelse return error.ExpectedSlotPosition) + 1,
+                                .start_position = 0,
                                 .pos = 0,
+                                .short_bytes = bytes,
                             };
                         },
                         else => return error.UnexpectedTag,
@@ -5150,13 +5160,7 @@ const CoreFile = struct {
     }
 
     pub fn setLength(self: *const CoreFile, len: u64) !void {
-        self.file.setLength(self.io, len) catch |err| switch (err) {
-            // the file is open in read-only mode.
-            // on windows, it will return AccessDenied.
-            // otherwise it will return NonResizable.
-            error.AccessDenied, error.NonResizable => return,
-            else => |e| return e,
-        };
+        try self.file.setLength(self.io, len);
     }
 
     pub fn sync(self: *const CoreFile) !void {
@@ -5191,11 +5195,12 @@ const CoreBufferedFile = struct {
             const r: *Reader = @alignCast(@fieldParentPtr("interface", io_r));
 
             const dest = limit.slice(try io_w.writableSliceGreedy(1));
+            const buffer_len = r.parent.memory.buffer.written().len;
 
             // read from the in-memory buffer
-            if (r.pos >= r.parent.memory_pos and r.pos < r.parent.memory_pos + r.parent.memory.buffer.written().len) {
-                const mem_pos = r.pos - r.parent.memory_pos;
-                const size = @min(dest.len, r.parent.memory.buffer.written()[mem_pos..].len);
+            if (r.pos >= r.parent.memory_pos and r.pos < r.parent.memory_pos + buffer_len) {
+                const mem_pos: usize = @intCast(r.pos - r.parent.memory_pos);
+                const size = @min(dest.len, buffer_len - mem_pos);
                 @memcpy(dest[0..size], r.parent.memory.buffer.written()[mem_pos..][0..size]);
                 r.pos += size;
                 io_w.advance(size);
@@ -5205,9 +5210,20 @@ const CoreBufferedFile = struct {
             else {
                 var file_reader = r.parent.file.reader();
                 file_reader.seekTo(r.pos) catch return error.ReadFailed;
-                const max_size = if (r.pos < r.parent.memory_pos) @min(dest.len, r.parent.memory_pos - r.pos) else dest.len;
+                const before_buffer = buffer_len > 0 and r.pos < r.parent.memory_pos;
+                const max_size: usize = if (before_buffer) @intCast(@min(dest.len, r.parent.memory_pos - r.pos)) else dest.len;
                 const size = file_reader.interface.readSliceShort(dest[0..max_size]) catch return error.ReadFailed;
-                if (size == 0 and max_size > 0) return error.EndOfStream;
+                if (size == 0 and max_size > 0) {
+                    // a sparse write can position the buffer past the file's end;
+                    // the gap between disk EOF and memory_pos reads as zeroes.
+                    if (before_buffer) {
+                        @memset(dest[0..max_size], 0);
+                        r.pos += max_size;
+                        io_w.advance(max_size);
+                        return max_size;
+                    }
+                    return error.EndOfStream;
+                }
                 r.pos += size;
                 io_w.advance(size);
                 return size;
