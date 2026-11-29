@@ -106,23 +106,23 @@ try history.appendContext(.{ .slot = try history.getSlot(-1) }, Ctx{});
 
 // get the most recent copy of the database, like a moment
 // in time. the -1 index will return the last index in the list.
-const moment_cursor = (try history.getCursor(-1)).?;
+const moment_cursor = try history.getCursor(-1) orelse unreachable;
 const moment = try DB.HashMap(.read_only).init(moment_cursor);
 
 // we can read the value of "foo" from the map by getting
 // the cursor to "foo" and then calling readBytesAlloc on it
-const foo_cursor = (try moment.getCursor(hashInt("foo"))).?;
+const foo_cursor = try moment.getCursor(hashInt("foo")) orelse unreachable;
 const foo_value = try foo_cursor.readBytesAlloc(allocator, MAX_READ_BYTES);
 defer allocator.free(foo_value);
 try std.testing.expectEqualStrings("foo", foo_value);
 
 // to get the "fruits" list, we get the cursor to it and
 // then pass it to the ArrayList init method
-const fruits_cursor = (try moment.getCursor(hashInt("fruits"))).?;
+const fruits_cursor = try moment.getCursor(hashInt("fruits")) orelse unreachable;
 const fruits = try DB.ArrayList(.read_only).init(fruits_cursor);
 
 // now we can get the first item from the fruits list and read it
-const apple_cursor = (try fruits.getCursor(0)).?;
+const apple_cursor = try fruits.getCursor(0) orelse unreachable;
 const apple_value = try apple_cursor.readBytesAlloc(allocator, MAX_READ_BYTES);
 defer allocator.free(apple_value);
 try std.testing.expectEqualStrings("apple", apple_value);
@@ -176,10 +176,10 @@ try moment.put(hashInt("random-number"), .{ .bytes_object = .{ .value = &random_
 Then, you can read it like this:
 
 ```zig
-const random_number_cursor = (try moment.getCursor(hashInt("random-number"))).?;
+const random_number_cursor = try moment.getCursor(hashInt("random-number")) orelse unreachable;
 var random_number_buffer: [32]u8 = undefined;
 const random_number = try random_number_cursor.readBytesObject(&random_number_buffer);
-try std.testing.expectEqualStrings("bi", &random_number.format_tag.?);
+try std.testing.expectEqualStrings("bi", &(random_number.format_tag orelse unreachable));
 const random_number_int = std.mem.readInt(u256, &random_number_buffer, .big);
 ```
 
@@ -194,7 +194,7 @@ const Ctx = struct {
     pub fn run(_: @This(), cursor: *DB.Cursor(.read_write)) !void {
         const moment = try DB.HashMap(.read_write).init(cursor.*);
 
-        const fruits_cursor = (try moment.getCursor(hashInt("fruits"))).?;
+        const fruits_cursor = try moment.getCursor(hashInt("fruits")) orelse unreachable;
         const fruits = try DB.ArrayList(.read_only).init(fruits_cursor);
 
         // create a new key called "food" whose initial value is
@@ -210,16 +210,16 @@ const Ctx = struct {
 };
 try history.appendContext(.{ .slot = try history.getSlot(-1) }, Ctx{});
 
-const moment_cursor = (try history.getCursor(-1)).?;
+const moment_cursor = try history.getCursor(-1) orelse unreachable;
 const moment = try DB.HashMap(.read_only).init(moment_cursor);
 
 // the food list includes the fruits
-const food_cursor = (try moment.getCursor(hashInt("food"))).?;
+const food_cursor = try moment.getCursor(hashInt("food")) orelse unreachable;
 const food = try DB.ArrayList(.read_only).init(food_cursor);
 try std.testing.expectEqual(6, try food.count());
 
 // ...but the fruits list hasn't been changed
-const fruits_cursor = (try moment.getCursor(hashInt("fruits"))).?;
+const fruits_cursor = try moment.getCursor(hashInt("fruits")) orelse unreachable;
 const fruits = try DB.ArrayList(.read_only).init(fruits_cursor);
 try std.testing.expectEqual(3, try fruits.count());
 ```
@@ -254,16 +254,16 @@ const Ctx = struct {
 };
 try history.appendContext(.{ .slot = try history.getSlot(-1) }, Ctx{});
 
-const moment_cursor = (try history.getCursor(-1)).?;
+const moment_cursor = try history.getCursor(-1) orelse unreachable;
 const moment = try DB.HashMap(.read_only).init(moment_cursor);
 
 // the cities list contains all four
-const cities_cursor = (try moment.getCursor(hashInt("cities"))).?;
+const cities_cursor = try moment.getCursor(hashInt("cities")) orelse unreachable;
 const cities = try DB.ArrayList(.read_only).init(cities_cursor);
 try std.testing.expectEqual(4, try cities.count());
 
 // ..but so does big-cities! we did not intend to mutate this
-const big_cities_cursor = (try moment.getCursor(hashInt("big-cities"))).?;
+const big_cities_cursor = try moment.getCursor(hashInt("big-cities")) orelse unreachable;
 const big_cities = try DB.ArrayList(.read_only).init(big_cities_cursor);
 try std.testing.expectEqual(4, try big_cities.count());
 ```
@@ -305,16 +305,16 @@ const Ctx = struct {
 };
 try history.appendContext(.{ .slot = try history.getSlot(-1) }, Ctx{});
 
-const moment_cursor = (try history.getCursor(-1)).?;
+const moment_cursor = try history.getCursor(-1) orelse unreachable;
 const moment = try DB.HashMap(.read_only).init(moment_cursor);
 
 // the cities list contains all four
-const cities_cursor = (try moment.getCursor(hashInt("cities"))).?;
+const cities_cursor = try moment.getCursor(hashInt("cities")) orelse unreachable;
 const cities = try DB.ArrayList(.read_only).init(cities_cursor);
 try std.testing.expectEqual(4, try cities.count());
 
 // and big-cities only contains the original two
-const big_cities_cursor = (try moment.getCursor(hashInt("big-cities"))).?;
+const big_cities_cursor = try moment.getCursor(hashInt("big-cities")) orelse unreachable;
 const big_cities = try DB.ArrayList(.read_only).init(big_cities_cursor);
 try std.testing.expectEqual(2, try big_cities.count());
 ```
@@ -379,13 +379,13 @@ try history.appendContext(.{ .slot = try history.getSlot(-1) }, Ctx{});
 To display a page, we walk the `SortedMap` instead of the `HashMap`. A web app would take a `page_size` and an `after` offset from the request (something like `/users?after=20`), so this is the xitdb equivalent of `ORDER BY username LIMIT page_size OFFSET after`:
 
 ```zig
-const moment_cursor = (try history.getCursor(-1)).?;
+const moment_cursor = try history.getCursor(-1) orelse unreachable;
 const moment = try DB.HashMap(.read_only).init(moment_cursor);
 
-const id_to_user_cursor = (try moment.getCursor(hashInt("id->user"))).?;
+const id_to_user_cursor = try moment.getCursor(hashInt("id->user")) orelse unreachable;
 const id_to_user = try DB.HashMap(.read_only).init(id_to_user_cursor);
 
-const username_to_id_cursor = (try moment.getCursor(hashInt("username->id"))).?;
+const username_to_id_cursor = try moment.getCursor(hashInt("username->id")) orelse unreachable;
 const username_to_id = try DB.SortedMap(.read_only).init(username_to_id_cursor);
 
 // a web request would supply these; here we just grab the first page
@@ -410,9 +410,9 @@ while (i < end) : (i += 1) {
     var user_id: [user_id_size]u8 = undefined;
     _ = try id_kv.value_cursor.readBytes(&user_id);
 
-    const user_cursor = (try id_to_user.getCursor(hashInt(&user_id))).?;
+    const user_cursor = try id_to_user.getCursor(hashInt(&user_id)) orelse unreachable;
     const user_map = try DB.HashMap(.read_only).init(user_cursor);
-    const name_cursor = (try user_map.getCursor(hashInt("name"))).?;
+    const name_cursor = try user_map.getCursor(hashInt("name")) orelse unreachable;
     const name = try name_cursor.readBytesAlloc(allocator, MAX_READ_BYTES);
     defer allocator.free(name);
 
@@ -480,7 +480,7 @@ If you need to set a format tag for the byte array, put it in the `format_tag` f
 To read a byte array incrementally, get a reader from a cursor:
 
 ```zig
-var long_text_cursor = (try moment.getCursor(hashInt("long-text"))).?;
+var long_text_cursor = try moment.getCursor(hashInt("long-text")) orelse unreachable;
 var read_buffer: [1024]u8 = undefined;
 var reader = try long_text_cursor.reader(&read_buffer);
 var count: usize = 0;
@@ -495,7 +495,7 @@ try std.testing.expectEqual(50, count);
 All data structures support iteration. Here's an example of iterating over an `ArrayList` and printing all of the keys and values of each `HashMap` contained in it:
 
 ```zig
-const people_cursor = (try moment.getCursor(hashInt("people"))).?;
+const people_cursor = try moment.getCursor(hashInt("people")) orelse unreachable;
 const people = try DB.ArrayList(.read_only).init(people_cursor);
 
 var people_iter = try people.iterator();
