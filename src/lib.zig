@@ -3594,50 +3594,32 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     };
 
                     pub fn init(unresolved_cursor: Cursor(write_mode)) !Iter {
+                        var iter: Iter = undefined;
+                        try iter.fill(unresolved_cursor);
+                        return iter;
+                    }
+
+                    // fills in place, because in debug builds every error return from a
+                    // function returning !Iter makes its own copy of the iterator
+                    fn fill(self: *Iter, unresolved_cursor: Cursor(write_mode)) !void {
                         const cursor = try unresolved_cursor.resolvedCursor();
-                        return .{
-                            .cursor = cursor,
-                            .core = switch (cursor.slot_ptr.slot.tag) {
-                                .none => .{
-                                    .size = 0,
-                                    .index = 0,
-                                    .stack = try BoundedArray(Level, ITERATOR_STACK_SIZE).init(0),
-                                },
-                                .array_list => blk: {
-                                    const position = cursor.slot_ptr.slot.value;
-                                    var core_reader = cursor.db.core.reader();
-                                    try core_reader.seekTo(position);
-                                    const header: ArrayListHeader = @bitCast(try takeInt(&core_reader.interface, ArrayListHeaderInt, .big));
-                                    break :blk .{
-                                        .size = try cursor.count(),
-                                        .index = 0,
-                                        .stack = try initStack(cursor, header.ptr),
-                                    };
-                                },
-                                .linked_array_list, .sorted_map, .sorted_set => blk: {
-                                    const position = cursor.slot_ptr.slot.value;
-                                    var core_reader = cursor.db.core.reader();
-                                    try core_reader.seekTo(position);
-                                    const header: BTreeHeader = @bitCast(try takeInt(&core_reader.interface, BTreeHeaderInt, .big));
-                                    break :blk .{
-                                        .size = try cursor.count(),
-                                        .index = 0,
-                                        .stack = try initStack(cursor, header.root_ptr + BTREE_NODE_HEADER_SIZE),
-                                    };
-                                },
-                                .hash_map, .hash_set => .{
-                                    .size = 0,
-                                    .index = 0,
-                                    .stack = try initStack(cursor, cursor.slot_ptr.slot.value),
-                                },
-                                .counted_hash_map, .counted_hash_set => .{
-                                    .size = 0,
-                                    .index = 0,
-                                    .stack = try initStack(cursor, cursor.slot_ptr.slot.value + byteSizeOf(u64)),
-                                },
-                                else => return error.UnexpectedTag,
+                        self.reset(cursor);
+                        switch (cursor.slot_ptr.slot.tag) {
+                            .none => {},
+                            .array_list => {
+                                const header = try arrayListHeader(cursor);
+                                self.core.size = header.size;
+                                try pushLevel(&self.core.stack, cursor, header.ptr);
                             },
-                        };
+                            .linked_array_list, .sorted_map, .sorted_set => {
+                                const header = try btreeHeader(cursor);
+                                self.core.size = header.size;
+                                try pushLevel(&self.core.stack, cursor, header.root_ptr + BTREE_NODE_HEADER_SIZE);
+                            },
+                            .hash_map, .hash_set => try pushLevel(&self.core.stack, cursor, cursor.slot_ptr.slot.value),
+                            .counted_hash_map, .counted_hash_set => try pushLevel(&self.core.stack, cursor, cursor.slot_ptr.slot.value + byteSizeOf(u64)),
+                            else => return error.UnexpectedTag,
+                        }
                     }
 
                     fn resolveStartIndex(index: i65, size: u64) ?u64 {
@@ -3647,92 +3629,113 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                         return @intCast(resolved_index);
                     }
 
-                    fn emptyIter(cursor: Cursor(write_mode)) !Iter {
-                        return .{ .cursor = cursor, .core = .{ .size = 0, .index = 0, .stack = try BoundedArray(Level, ITERATOR_STACK_SIZE).init(0) } };
+                    // resets self to an empty iterator over cursor
+                    fn reset(self: *Iter, cursor: Cursor(write_mode)) void {
+                        self.cursor = cursor;
+                        self.core.size = 0;
+                        self.core.index = 0;
+                        self.core.stack.len = 0;
                     }
 
                     pub fn initSortedFromIndex(unresolved_cursor: Cursor(write_mode), start_index: i65) !Iter {
+                        var iter: Iter = undefined;
+                        try iter.fillSortedFromIndex(unresolved_cursor, start_index);
+                        return iter;
+                    }
+
+                    fn fillSortedFromIndex(self: *Iter, unresolved_cursor: Cursor(write_mode), start_index: i65) !void {
                         const cursor = try unresolved_cursor.resolvedCursor();
+                        self.reset(cursor);
                         switch (cursor.slot_ptr.slot.tag) {
                             // an unwritten map is .none (like iterator()): yield nothing
-                            .none => return emptyIter(cursor),
+                            .none => return,
                             .sorted_map, .sorted_set => {},
                             else => return error.UnexpectedTag,
                         }
-                        const total = try cursor.count();
-                        const idx = resolveStartIndex(start_index, total) orelse return emptyIter(cursor);
-                        const root_ptr = try sortedRootPtr(cursor);
-                        return .{
-                            .cursor = cursor,
-                            .core = .{ .size = total, .index = idx, .stack = try sortedStackFromIndex(cursor, root_ptr, idx) },
-                        };
+                        const header = try btreeHeader(cursor);
+                        const idx = resolveStartIndex(start_index, header.size) orelse return;
+                        try sortedStackFromIndex(&self.core.stack, cursor, header.root_ptr, idx);
+                        self.core.size = header.size;
+                        self.core.index = idx;
                     }
 
                     pub fn initSortedFromKey(unresolved_cursor: Cursor(write_mode), start_key: []const u8) !Iter {
+                        var iter: Iter = undefined;
+                        try iter.fillSortedFromKey(unresolved_cursor, start_key);
+                        return iter;
+                    }
+
+                    fn fillSortedFromKey(self: *Iter, unresolved_cursor: Cursor(write_mode), start_key: []const u8) !void {
                         const cursor = try unresolved_cursor.resolvedCursor();
+                        self.reset(cursor);
                         switch (cursor.slot_ptr.slot.tag) {
-                            .none => return emptyIter(cursor),
+                            .none => return,
                             .sorted_map, .sorted_set => {},
                             else => return error.UnexpectedTag,
                         }
-                        const total = try cursor.count();
-                        const root_ptr = try sortedRootPtr(cursor);
-                        const built = try sortedStackFromKey(cursor, root_ptr, start_key);
-                        return .{
-                            .cursor = cursor,
-                            .core = .{ .size = total, .index = built.before, .stack = built.stack },
-                        };
+                        const header = try btreeHeader(cursor);
+                        const before = try sortedStackFromKey(&self.core.stack, cursor, header.root_ptr, start_key);
+                        self.core.size = header.size;
+                        self.core.index = before;
                     }
 
                     pub fn initArrayListFromIndex(unresolved_cursor: Cursor(write_mode), start_index: i65) !Iter {
+                        var iter: Iter = undefined;
+                        try iter.fillArrayListFromIndex(unresolved_cursor, start_index);
+                        return iter;
+                    }
+
+                    fn fillArrayListFromIndex(self: *Iter, unresolved_cursor: Cursor(write_mode), start_index: i65) !void {
                         const cursor = try unresolved_cursor.resolvedCursor();
+                        self.reset(cursor);
                         switch (cursor.slot_ptr.slot.tag) {
-                            .none => return emptyIter(cursor),
+                            .none => return,
                             .array_list => {},
                             else => return error.UnexpectedTag,
                         }
-                        var core_reader = cursor.db.core.reader();
-                        try core_reader.seekTo(cursor.slot_ptr.slot.value);
-                        const header: ArrayListHeader = @bitCast(try takeInt(&core_reader.interface, ArrayListHeaderInt, .big));
-                        const idx = resolveStartIndex(start_index, header.size) orelse return emptyIter(cursor);
+                        const header = try arrayListHeader(cursor);
+                        const idx = resolveStartIndex(start_index, header.size) orelse return;
                         const last_key = header.size - 1;
                         const shift: u6 = @intCast(if (last_key < SLOT_COUNT) 0 else std.math.log(u64, SLOT_COUNT, last_key));
-                        return .{
-                            .cursor = cursor,
-                            .core = .{ .size = header.size, .index = idx, .stack = try arrayListStackFromIndex(cursor, header.ptr, idx, shift) },
-                        };
+                        try arrayListStackFromIndex(&self.core.stack, cursor, header.ptr, idx, shift);
+                        self.core.size = header.size;
+                        self.core.index = idx;
                     }
 
                     pub fn initLinkedArrayListFromIndex(unresolved_cursor: Cursor(write_mode), start_index: i65) !Iter {
+                        var iter: Iter = undefined;
+                        try iter.fillLinkedArrayListFromIndex(unresolved_cursor, start_index);
+                        return iter;
+                    }
+
+                    fn fillLinkedArrayListFromIndex(self: *Iter, unresolved_cursor: Cursor(write_mode), start_index: i65) !void {
                         const cursor = try unresolved_cursor.resolvedCursor();
+                        self.reset(cursor);
                         switch (cursor.slot_ptr.slot.tag) {
-                            .none => return emptyIter(cursor),
+                            .none => return,
                             .linked_array_list => {},
                             else => return error.UnexpectedTag,
                         }
-                        var core_reader = cursor.db.core.reader();
-                        try core_reader.seekTo(cursor.slot_ptr.slot.value);
-                        const header: BTreeHeader = @bitCast(try takeInt(&core_reader.interface, BTreeHeaderInt, .big));
-                        const idx = resolveStartIndex(start_index, header.size) orelse return emptyIter(cursor);
-                        return .{
-                            .cursor = cursor,
-                            .core = .{ .size = header.size, .index = idx, .stack = try btreeStackFromIndex(cursor, header.root_ptr, idx) },
-                        };
+                        const header = try btreeHeader(cursor);
+                        const idx = resolveStartIndex(start_index, header.size) orelse return;
+                        try btreeStackFromIndex(&self.core.stack, cursor, header.root_ptr, idx);
+                        self.core.size = header.size;
+                        self.core.index = idx;
                     }
 
-                    fn sortedRootPtr(cursor: Cursor(write_mode)) !u64 {
-                        switch (cursor.slot_ptr.slot.tag) {
-                            .sorted_map, .sorted_set => {},
-                            else => return error.UnexpectedTag,
-                        }
+                    fn arrayListHeader(cursor: Cursor(write_mode)) !ArrayListHeader {
                         var core_reader = cursor.db.core.reader();
                         try core_reader.seekTo(cursor.slot_ptr.slot.value);
-                        const header: BTreeHeader = @bitCast(try takeInt(&core_reader.interface, BTreeHeaderInt, .big));
-                        return header.root_ptr;
+                        return @bitCast(try takeInt(&core_reader.interface, ArrayListHeaderInt, .big));
                     }
 
-                    fn sortedStackFromIndex(cursor: Cursor(write_mode), root_ptr: u64, start_index: u64) !BoundedArray(Level, ITERATOR_STACK_SIZE) {
-                        var stack = try BoundedArray(Level, ITERATOR_STACK_SIZE).init(0);
+                    fn btreeHeader(cursor: Cursor(write_mode)) !BTreeHeader {
+                        var core_reader = cursor.db.core.reader();
+                        try core_reader.seekTo(cursor.slot_ptr.slot.value);
+                        return @bitCast(try takeInt(&core_reader.interface, BTreeHeaderInt, .big));
+                    }
+
+                    fn sortedStackFromIndex(stack: *BoundedArray(Level, ITERATOR_STACK_SIZE), cursor: Cursor(write_mode), root_ptr: u64, start_index: u64) !void {
                         var node_ptr = root_ptr;
                         var rem = start_index;
                         while (true) {
@@ -3742,7 +3745,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                                 .leaf => {
                                     if (rem >= node.num) return error.InvalidBTreeNode;
                                     try stack.append(.{ .position = position, .block = node.entries, .index = @intCast(rem) });
-                                    return stack;
+                                    return;
                                 },
                                 .branch => {
                                     var i: u8 = 0;
@@ -3756,8 +3759,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                         }
                     }
 
-                    fn sortedStackFromKey(cursor: Cursor(write_mode), root_ptr: u64, key: []const u8) !struct { stack: BoundedArray(Level, ITERATOR_STACK_SIZE), before: u64 } {
-                        var stack = try BoundedArray(Level, ITERATOR_STACK_SIZE).init(0);
+                    fn sortedStackFromKey(stack: *BoundedArray(Level, ITERATOR_STACK_SIZE), cursor: Cursor(write_mode), root_ptr: u64, key: []const u8) !u64 {
                         var node_ptr = root_ptr;
                         var before: u64 = 0;
                         while (true) {
@@ -3768,7 +3770,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                                     const search = try cursor.db.sortedLeafSearch(&node, key);
                                     before += search.index;
                                     try stack.append(.{ .position = position, .block = node.entries, .index = search.index });
-                                    return .{ .stack = stack, .before = before };
+                                    return before;
                                 },
                                 .branch => {
                                     const i = try cursor.db.sortedBranchSearch(&node, key);
@@ -3783,15 +3785,14 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     // descend the array-list radix trie to `start_index`, pushing one
                     // Level per tier with its index set to that tier's child slot.
                     // nextInternal then walks forward from there.
-                    fn arrayListStackFromIndex(cursor: Cursor(write_mode), root_ptr: u64, start_index: u64, shift: u6) !BoundedArray(Level, ITERATOR_STACK_SIZE) {
-                        var stack = try BoundedArray(Level, ITERATOR_STACK_SIZE).init(0);
+                    fn arrayListStackFromIndex(stack: *BoundedArray(Level, ITERATOR_STACK_SIZE), cursor: Cursor(write_mode), root_ptr: u64, start_index: u64, shift: u6) !void {
                         var pos = root_ptr;
                         var sh = shift;
                         while (true) {
                             const block = try readSlotBlock(cursor, pos);
                             const i: u8 = @intCast(start_index >> (sh * BIT_COUNT) & MASK);
                             try stack.append(.{ .position = pos, .block = block, .index = i });
-                            if (sh == 0) return stack;
+                            if (sh == 0) return;
                             // every tier above the leaf is a populated .index slot for
                             // any start_index < size, so this child always exists
                             pos = block[i].value;
@@ -3801,8 +3802,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
 
                     // descend the linked-array-list count b-tree to `start_index`; the
                     // positional analog of sortedStackFromIndex (no separator keys).
-                    fn btreeStackFromIndex(cursor: Cursor(write_mode), root_ptr: u64, start_index: u64) !BoundedArray(Level, ITERATOR_STACK_SIZE) {
-                        var stack = try BoundedArray(Level, ITERATOR_STACK_SIZE).init(0);
+                    fn btreeStackFromIndex(stack: *BoundedArray(Level, ITERATOR_STACK_SIZE), cursor: Cursor(write_mode), root_ptr: u64, start_index: u64) !void {
                         var node_ptr = root_ptr;
                         var rem = start_index;
                         while (true) {
@@ -3812,7 +3812,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                                 .leaf => {
                                     if (rem >= node.num) return error.InvalidBTreeNode;
                                     try stack.append(.{ .position = position, .block = node.values, .index = @intCast(rem) });
-                                    return stack;
+                                    return;
                                 },
                                 .branch => {
                                     var i: u8 = 0;
@@ -3862,14 +3862,12 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                         return index_block;
                     }
 
-                    fn initStack(cursor: Cursor(write_mode), position: u64) !BoundedArray(Level, ITERATOR_STACK_SIZE) {
-                        var stack = try BoundedArray(Level, ITERATOR_STACK_SIZE).init(0);
+                    fn pushLevel(stack: *BoundedArray(Level, ITERATOR_STACK_SIZE), cursor: Cursor(write_mode), position: u64) !void {
                         try stack.append(.{
                             .position = position,
                             .block = try readSlotBlock(cursor, position),
                             .index = 0,
                         });
-                        return stack;
                     }
 
                     fn nextInternal(self: *Iter, comptime node_offset: u64) !?Cursor(.read_only) {
@@ -5385,7 +5383,7 @@ fn BoundedArray(comptime T: type, comptime buffer_capacity: usize) type {
             return self.slice();
         }
 
-        pub fn get(self: Self, i: usize) T {
+        pub fn get(self: *const Self, i: usize) T {
             return self.constSlice()[i];
         }
 
@@ -5393,7 +5391,7 @@ fn BoundedArray(comptime T: type, comptime buffer_capacity: usize) type {
             self.slice()[i] = item;
         }
 
-        pub fn ensureUnusedCapacity(self: Self, additional_count: usize) error{Overflow}!void {
+        pub fn ensureUnusedCapacity(self: *const Self, additional_count: usize) error{Overflow}!void {
             if (self.len + additional_count > buffer_capacity) {
                 return error.Overflow;
             }
