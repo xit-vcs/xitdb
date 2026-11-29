@@ -1210,6 +1210,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     var reader = self.core.reader();
                     try reader.seekTo(header_ptr);
                     const header: BTreeHeader = @bitCast(try takeInt(&reader.interface, BTreeHeaderInt, .big));
+                    const new_size = std.math.add(u64, header.size, 1) catch return error.Overflow;
 
                     const result = try self.btreeInsert(header.root_ptr, header.size, frozen_at, 0);
                     const new_root_ptr = try self.btreeGrowRoot(result);
@@ -1218,7 +1219,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     // in the rest of the path leaves the tree and header consistent
                     var writer = self.core.writer();
                     try writer.seekTo(header_ptr);
-                    try writer.interface.writeInt(BTreeHeaderInt, @bitCast(BTreeHeader{ .root_ptr = new_root_ptr, .size = header.size + 1 }), .big);
+                    try writer.interface.writeInt(BTreeHeaderInt, @bitCast(BTreeHeader{ .root_ptr = new_root_ptr, .size = new_size }), .big);
 
                     // fill in the value via the rest of the path
                     return self.readSlotPointer(write_mode, Ctx, path[1..], .{ .position = result.value_position, .slot = .{} }, frozen_at);
@@ -1266,6 +1267,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     const header_a: BTreeHeader = @bitCast(try takeInt(&reader.interface, BTreeHeaderInt, .big));
                     try reader.seekTo(linked_array_list_concat.list.value);
                     const header_b: BTreeHeader = @bitCast(try takeInt(&reader.interface, BTreeHeaderInt, .big));
+                    const new_size = std.math.add(u64, header_a.size, header_b.size) catch return error.Overflow;
 
                     // the join result shares subtrees with both operands (and the
                     // second operand stays live), so freeze everything created so far:
@@ -1278,7 +1280,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     // that a failure there leaves the tree and header consistent
                     var writer = self.core.writer();
                     try writer.seekTo(header_ptr);
-                    try writer.interface.writeInt(BTreeHeaderInt, @bitCast(BTreeHeader{ .root_ptr = new_root_ptr, .size = header_a.size + header_b.size }), .big);
+                    try writer.interface.writeInt(BTreeHeaderInt, @bitCast(BTreeHeader{ .root_ptr = new_root_ptr, .size = new_size }), .big);
 
                     return self.readSlotPointer(write_mode, Ctx, path[1..], slot_ptr, frozen_at);
                 },
@@ -1291,6 +1293,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     var reader = self.core.reader();
                     try reader.seekTo(header_ptr);
                     const header: BTreeHeader = @bitCast(try takeInt(&reader.interface, BTreeHeaderInt, .big));
+                    const new_size = std.math.add(u64, header.size, 1) catch return error.Overflow;
 
                     if (index >= header.size or index < -@as(i65, header.size)) {
                         return error.KeyNotFound;
@@ -1307,7 +1310,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     // in the rest of the path leaves the tree and header consistent
                     var writer = self.core.writer();
                     try writer.seekTo(header_ptr);
-                    try writer.interface.writeInt(BTreeHeaderInt, @bitCast(BTreeHeader{ .root_ptr = new_root_ptr, .size = header.size + 1 }), .big);
+                    try writer.interface.writeInt(BTreeHeaderInt, @bitCast(BTreeHeader{ .root_ptr = new_root_ptr, .size = new_size }), .big);
 
                     return self.readSlotPointer(write_mode, Ctx, path[1..], .{ .position = result.value_position, .slot = .{} }, frozen_at);
                 },
@@ -1676,7 +1679,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
             is_empty: bool,
         };
 
-        fn readMapSlot(self: *Database(db_kind, HashInt), index_pos: u64, key_hash: HashInt, key_offset: u8, comptime write_mode: WriteMode, target: HashMapSlotKind, frozen_at: u64) !HashMapGetResult {
+        fn readMapSlot(self: *Database(db_kind, HashInt), index_pos: u64, key_hash: HashInt, key_offset: u16, comptime write_mode: WriteMode, target: HashMapSlotKind, frozen_at: u64) !HashMapGetResult {
             if (key_offset >= (HASH_SIZE * 8) / BIT_COUNT) {
                 return error.KeyOffsetExceeded;
             }
@@ -1740,6 +1743,8 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                 .kv_pair => {
                     try reader.seekTo(ptr);
                     const kv_pair: KeyValuePair = @bitCast(try takeInt(&reader.interface, KeyValuePairInt, .big));
+                    try kv_pair.key_slot.tag.validate();
+                    try kv_pair.value_slot.tag.validate();
 
                     if (kv_pair.hash == key_hash) {
                         if (write_mode == .read_write) {
@@ -1804,7 +1809,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
             }
         }
 
-        fn removeMapSlot(self: *Database(db_kind, HashInt), index_pos: u64, key_hash: HashInt, key_offset: u8, frozen_at: u64) !Slot {
+        fn removeMapSlot(self: *Database(db_kind, HashInt), index_pos: u64, key_hash: HashInt, key_offset: u16, frozen_at: u64) !Slot {
             if (key_offset >= (HASH_SIZE * 8) / BIT_COUNT) {
                 return error.KeyOffsetExceeded;
             }
@@ -1835,6 +1840,8 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                 .kv_pair => blk: {
                     try reader.seekTo(slot.value);
                     const kv_pair: KeyValuePair = @bitCast(try takeInt(&reader.interface, KeyValuePairInt, .big));
+                    try kv_pair.key_slot.tag.validate();
+                    try kv_pair.value_slot.tag.validate();
                     if (kv_pair.hash == key_hash) {
                         break :blk .{ .tag = .none };
                     } else {
@@ -2035,7 +2042,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
             const kind_int = try takeInt(&block_reader, u8, .big);
             const kind = std.enums.fromInt(BTreeNodeKind, kind_int) orelse return error.InvalidBTreeNodeKind;
             const num = try takeInt(&block_reader, u8, .big);
-            if (num > BTREE_SLOT_COUNT) return error.InvalidBTreeNode;
+            if (num > BTREE_SLOT_COUNT or (kind == .branch and num == 0)) return error.InvalidBTreeNode;
             var node = BTreeNode{ .kind = kind, .num = num };
             switch (kind) {
                 .leaf => {
@@ -2130,7 +2137,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                 if (size < BTREE_LEAF_BLOCK_SIZE) return error.EndOfStream;
                 const kind = std.enums.fromInt(BTreeNodeKind, block[0]) orelse return error.InvalidBTreeNodeKind;
                 const num = block[1];
-                if (num > BTREE_SLOT_COUNT) return error.InvalidBTreeNode;
+                if (num > BTREE_SLOT_COUNT or (kind == .branch and num == 0)) return error.InvalidBTreeNode;
                 if (kind == .branch and size < branch_block_size) return error.EndOfStream;
 
                 var i: usize = 0;
@@ -2615,7 +2622,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
             const kind_int = try takeInt(&block_reader, u8, .big);
             const kind = std.enums.fromInt(SortedNodeKind, kind_int) orelse return error.InvalidBTreeNodeKind;
             const num = try takeInt(&block_reader, u8, .big);
-            if (num > BTREE_SLOT_COUNT) return error.InvalidBTreeNode;
+            if (num > BTREE_SLOT_COUNT or (kind == .branch and num == 0)) return error.InvalidBTreeNode;
             var node = SortedNode{ .kind = kind, .num = num };
             switch (kind) {
                 .leaf => {
@@ -2981,7 +2988,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     @memcpy(left.counts[0..left_n], counts[0..left_n]);
                     var right = SortedNode{ .kind = .branch, .num = @intCast(right_n) };
                     @memcpy(right.children[0..right_n], children[left_n..total]);
-                    @memcpy(right.separators[0..right_n], separators[left_n..total]);
+                    @memcpy(right.separators[1..right_n], separators[left_n + 1 .. total]);
                     @memcpy(right.counts[0..right_n], counts[left_n..total]);
                     const separator = separators[left_n];
                     const left_ptr = try self.sortedWriteNode(left, node_ptr, frozen_at);
@@ -4331,7 +4338,11 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                 // number of keys strictly less than `key` (the inverse of getByIndex)
                 pub fn rank(self: SortedMap(write_mode), key: []const u8) !u64 {
                     const slot_ptr = try self.cursor.resolved();
-                    if (slot_ptr.slot.tag == .none) return 0;
+                    switch (slot_ptr.slot.tag) {
+                        .none => return 0,
+                        .sorted_map, .sorted_set => {},
+                        else => return error.UnexpectedTag,
+                    }
                     var core_reader = self.cursor.db.core.reader();
                     try core_reader.seekTo(slot_ptr.slot.value);
                     const header: BTreeHeader = @bitCast(try takeInt(&core_reader.interface, BTreeHeaderInt, .big));
@@ -4815,7 +4826,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     const kind_int = try takeInt(&reader.interface, u8, .big);
                     const kind = std.enums.fromInt(BTreeNodeKind, kind_int) orelse return error.InvalidBTreeNodeKind;
                     const num = try takeInt(&reader.interface, u8, .big);
-                    if (num > BTREE_SLOT_COUNT) return error.InvalidBTreeNode;
+                    if (num > BTREE_SLOT_COUNT or (kind == .branch and num == 0)) return error.InvalidBTreeNode;
 
                     const header = NodeHeader{ .kind_int = kind_int, .num = num };
                     return switch (kind) {
@@ -4955,7 +4966,7 @@ pub fn Database(comptime db_kind: DatabaseKind, comptime HashInt: type) type {
                     const kind_int = try takeInt(&reader.interface, u8, .big);
                     const kind = std.enums.fromInt(SortedNodeKind, kind_int) orelse return error.InvalidBTreeNodeKind;
                     const num = try takeInt(&reader.interface, u8, .big);
-                    if (num > BTREE_SLOT_COUNT) return error.InvalidBTreeNode;
+                    if (num > BTREE_SLOT_COUNT or (kind == .branch and num == 0)) return error.InvalidBTreeNode;
 
                     const header = NodeHeader{ .kind_int = kind_int, .num = num };
                     return switch (kind) {
